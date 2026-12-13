@@ -70,7 +70,13 @@ def json_rest_post(input_d):
     if VERBOSE:
         print("Calling:")
         print(data_json)
-    response = requests.post(RSS_URL, data=data_json)
+    # tt-rss rejects a body that is not sent as JSON: without
+    # Content-Type: application/json the API answers INCORRECT_USAGE.
+    # requests defaults to application/x-www-form-urlencoded when using data=,
+    # so set the header explicitly.
+    response = requests.post(
+        RSS_URL, data=data_json, headers={"Content-Type": "application/json"}
+    )
     # print response.text
     result = json.loads(response.text)
     if VERBOSE:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import datetime
+from html import unescape
 from html.parser import HTMLParser
 import re
 import sys
@@ -13,6 +14,16 @@ from playwright.sync_api import sync_playwright
 
 XHTML_NS = "http://www.w3.org/1999/xhtml"
 
+# gocomics.com sits behind a WAF (BunnyCDN) that answers the default headless
+# Chromium User-Agent ("HeadlessChrome/…") and bare urllib/requests calls with
+# an "403 - Access Forbidden" page. A normal desktop Chrome User-Agent in a
+# regular browsing context is served normally, so present that instead.
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/135.0.0.0 Safari/537.36"
+)
+
 numberOfDaysToScrap = 7
 SLEEP_BETWEEN_COMICS = 10
 SLEEP_BETWEEN_RETRIES = 600
@@ -22,9 +33,14 @@ MAX_RETRIES = 0
 def open_url(url):
     with sync_playwright() as p:
         browser = p.chromium.launch()
-        page = browser.new_page()
+        context = browser.new_context(
+            user_agent=BROWSER_USER_AGENT,
+            locale="en-US",
+        )
+        page = context.new_page()
         page.goto(url)
         content = page.content() # This will contain the JS-rendered data
+        context.close()
         browser.close()
         return content
 
@@ -36,14 +52,21 @@ def get_homepage_data(strip_id):
             HTMLParser.__init__(self)
             self.title = ""
             self.in_title = False
+            self.in_script = False
+            self.series = None
 
         def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
             if tag == "title":
                 self.in_title = True
+            if tag == "script" and attrs.get("type") == "application/ld+json":
+                self.in_script = True
 
         def handle_endtag(self, tag):
             if tag == "title":
                 self.in_title = False
+            if tag == "script":
+                self.in_script = False
 
         def handle_data(self, data):
             if self.in_title and not self.title:
@@ -52,12 +75,24 @@ def get_homepage_data(strip_id):
                 match_obj = re.match("Read (.*) by .*", self.title)
                 if match_obj:
                     self.title = match_obj.group(1)
+            elif self.in_script:
+                # The page <title> is now just "GoComics"; the comic name
+                # lives in the ComicSeries ld+json block.
+                try:
+                    data = json.loads(data)
+                except Exception:
+                    return
+                if isinstance(data, dict) and data.get("@type") == "ComicSeries":
+                    self.series = data.get("name")
 
     homepage_url = "https://www.gocomics.com/%s" % strip_id
     homepage_file = open_url(homepage_url)
     parser = HomepageParser()
     parser.feed(homepage_file)
     parser.close()
+
+    if parser.series:
+        parser.title = parser.series
 
     if not parser.title:
         return None, []
@@ -73,51 +108,52 @@ def get_homepage_data(strip_id):
 
 
 def get_strip_image_url(strip_url):
+    """Return the image URL of the strip on a dated GoComics page.
+
+    The old site wrapped the strip in <section class="ShowComicViewer"> with an
+    embedded ld+json ImageObject; the current site renders it directly as
+    <img class="…comic__image…">, with the strip date in the alt text
+    ("… for December 13, 2026"). Return that image, dropping the CDN image
+    optimizer query so the original asset is used.
+    """
+
     class ImageParser(HTMLParser):
-        def __init__(self):
+        def __init__(self, expected_date):
             HTMLParser.__init__(self)
-            self.image_url = None
-            self.in_script = False
-            self.in_viewer = False
+            self.expected_date = expected_date
+            self.first_url = None
+            self.dated_url = None
 
         def handle_starttag(self, tag, attrs):
-            if tag.lower() == "section":
-                for attr in attrs:
-                    if attr[0] == "class" and "ShowComicViewer" in attr[1]:
-                        self.in_viewer = True
-            if self.in_viewer and tag.lower() == "script":
-                for attr in attrs:
-                    if attr[0] == "type" and attr[1] == "application/ld+json":
-                        self.in_script = True
+            if tag.lower() != "img":
+                return
+            attrs = dict(attrs)
+            if "comic__image" not in attrs.get("class", ""):
+                return
+            src = attrs.get("src")
+            if not src:
+                return
+            src = unescape(src).split("?")[0]
+            if self.first_url is None:
+                self.first_url = src
+            if self.expected_date and self.expected_date in attrs.get("alt", ""):
+                self.dated_url = src
 
-        def handle_endtag(self, tag):
-            if tag.lower() == "script":
-                self.in_script = False
-            if tag.lower() == "section":
-                self.in_viewer = False
+    expected_date = None
+    match = re.search(r"/(\d{4})/(\d{2})/(\d{2})/?$", strip_url)
+    if match:
+        date = datetime.date(
+            int(match.group(1)), int(match.group(2)), int(match.group(3))
+        )
+        expected_date = "for %s %d, %d" % (date.strftime("%B"), date.day, date.year)
 
-        def handle_data(self, data):
-            if self.in_script:
-                data = data.encode("utf-8").decode("unicode_escape")
-                data = json.loads(data)
-                if "@type" in data.keys() and data["@type"] == "ImageObject":
-                    #print(data)
-                    self.image_url = data["url"]
-
-    parser = ImageParser()
-    try:
-        strip_file = open_url(strip_url)
-    except urllib.error.HTTPError as e:
-        if e.code == 302 or e.code == 404:
-            # Skip over strip URLs that generate redirects, they must not have
-            # existed.
-            return None
-        else:
-            raise
-    parser.feed(strip_file)
+    parser = ImageParser(expected_date)
+    parser.feed(open_url(strip_url))
     parser.close()
 
-    return parser.image_url
+    # The first comic__image on the page is the requested strip; use it when
+    # the alt text no longer carries the date.
+    return parser.dated_url or parser.first_url
 
 
 def scrape(comic_id):

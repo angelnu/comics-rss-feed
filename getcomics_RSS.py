@@ -136,18 +136,15 @@ class HomepageParser(HTMLParser):
     def __init__(self, url):
         HTMLParser.__init__(self)
         self.in_script = False
-        # Open URL
-        req = urllib.request.Request(url)
-        req.add_header("User-Agent", USER_AGENT)
-        urlopener = urllib.request.urlopen(req)
-
-        # Parse URL
+        # Fetch through the browser (see gocomicsScrape.open_url): gocomics.com
+        # answers bare urllib requests and the headless Chromium User-Agent
+        # with a "403 - Access Forbidden" page, while a normal desktop Chrome
+        # context is served.
         self.__comic_ids = []
-        self.feed(str(urlopener.read()))
+        self.feed(gocomicsScrape.open_url(url))
 
-        # Close parser and URL
+        # Close the parser
         self.close()
-        urlopener.close()
 
         # Check that we found links
         if len(self.get_comic_ids()) == 0:

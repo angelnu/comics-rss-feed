@@ -173,10 +173,15 @@ class HomepageParser(HTMLParser):
 
     def handle_data(self, data):
         if self.in_script:
-            data = data.encode("utf-8").decode("unicode_escape")
-            data = json.loads(data)
-            if "@type" in data.keys() and data["@type"] == "ItemList":
-                print(data)
+            # The ld+json block is fed as-is now that the page is fetched as
+            # text: the old str(bytes)+unicode_escape round-trip corrupted the
+            # JSON of comics whose name has non-ASCII characters (e.g. "Baldo
+            # en Español"), which made json.loads raise and the scrape fail.
+            try:
+                data = json.loads(data)
+            except ValueError:
+                return
+            if isinstance(data, dict) and data.get("@type") == "ItemList":
                 for item in data["itemListElement"]:
                     url = item["url"]  # example: 'https://www.gocomics.com/1-and-done'
                     matchObj = re.match(
